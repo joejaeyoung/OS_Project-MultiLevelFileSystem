@@ -35,6 +35,88 @@
 
 ---
 
+## 🏗️ 아키텍처
+
+### inode는 그대로 두고 슬롯만 다시 나눴다
+
+가장 먼저 고민한 건 "주소 배열을 늘릴 것인가"였습니다. 늘리면 온디스크 `dinode` 크기가 바뀌고, 그러면 inode가 블록에 몇 개 들어가는지부터 mkfs까지 전부 따라 바뀝니다.
+그래서 **13칸은 그대로 두고 용도만 재배분**했습니다.
+
+```mermaid
+flowchart LR
+  subgraph IN["struct dinode.addrs[13] — 크기 불변"]
+    D["addrs[0..5]<br/>Direct 6칸"]
+    L1["addrs[6..9]<br/>1-Level 4칸"]
+    L2["addrs[10..11]<br/>2-Level 2칸"]
+    L3["addrs[12]<br/>3-Level 1칸"]
+  end
+  D --> DB["데이터 블록 6개"]
+  L1 --> I1["인덱스 1단<br/>4 × 128 = 512"]
+  L2 --> I2["인덱스 2단<br/>2 × 128² = 32,768"]
+  L3 --> I3["인덱스 3단<br/>128³ = 2,097,152"]
+  style L3 fill:#ffe6cc
+```
+
+| 레벨 | 슬롯 | 커버 블록 | 파일 내 블록 번호 | 접근 시 disk I/O |
+| --- | --- | ---: | --- | ---: |
+| Direct | `addrs[0..5]` | 6 | 0 – 5 | 0 |
+| 1-Level | `addrs[6..9]` | 512 | 6 – 517 | 1 |
+| 2-Level | `addrs[10..11]` | 32,768 | 518 – 33,285 | 2 |
+| 3-Level | `addrs[12]` | 2,097,152 | 33,286 – 2,130,437 | 3 |
+
+**최대 파일 = 2,130,438 블록 ≈ 1.02 GB.** 원본 xv6의 140 블록(약 70 KB)에서 약 15,000배입니다.
+대가는 명확합니다. 깊은 레벨일수록 인덱스 블록을 그만큼 더 읽어야 합니다.
+
+### bmap()은 누적 차감으로 단계를 고른다
+
+레벨마다 범위를 따로 계산하지 않고, 앞 단계에서 커버한 만큼 `bn`을 깎아 나갑니다. 각 단계는 자기 구간만 보면 됩니다.
+
+```mermaid
+flowchart TB
+  S["bmap(ip, bn)"] --> C1{"bn &lt; 6"}
+  C1 -->|"예"| R1["addrs[bn]<br/>없으면 balloc"]
+  C1 -->|"아니오"| M1["bn -= 6"]
+  M1 --> C2{"bn &lt; 4 × 128"}
+  C2 -->|"예"| R2["addrs[bn/128 + 6]<br/>→ 인덱스 1단 → 데이터"]
+  C2 -->|"아니오"| M2["bn -= 4 × 128"]
+  M2 --> C3{"bn &lt; 2 × 128²"}
+  C3 -->|"예"| R3["addrs[bn/128² + 10]<br/>→ 1단 → 2단 → 데이터"]
+  C3 -->|"아니오"| M3["bn -= 2 × 128²"]
+  M3 --> C4{"bn &lt; 128³"}
+  C4 -->|"예"| R4["addrs[12]<br/>→ 1단 → 2단 → 3단 → 데이터"]
+  C4 -->|"아니오"| P["panic: bmap out of range"]
+  style R4 fill:#ffe6cc
+```
+
+인덱스 블록은 **필요해질 때 만듭니다.** 엔트리가 0이면 그 자리에서 `balloc` 하고 `log_write`로 기록한 뒤 내려갑니다. 버퍼도 한 번에 하나만 잡고 바로 놓아 줍니다.
+
+### 깨진 엔트리를 미할당으로 보는 방어 분기
+
+인덱스 블록 안의 엔트리를 읽을 때 `0`뿐 아니라 `sb.size` 이상인 값도 미할당으로 취급해 다시 할당합니다.
+
+```c
+if((addr = level1[idx]) == 0 || addr >= sb.size){
+  level1[idx] = addr = balloc(ip->dev);
+  log_write(bp);
+}
+```
+
+이 가드는 **인덱스 블록 내부 엔트리에만** 걸려 있습니다. `addrs[]` 최상위 슬롯과 Direct 블록은 `== 0`만 봅니다.
+
+### itrunc가 닿는 범위
+
+```mermaid
+flowchart LR
+  IT["itrunc(ip)"] --> A["addrs[0..5] Direct<br/>bfree"]
+  IT --> B["addrs[6..9] 1-Level<br/>엔트리 128개 + 인덱스 블록 bfree"]
+  IT -.->|"해제하지 않음"| C["addrs[10..11] 2-Level<br/>addrs[12] 3-Level"]
+  style C fill:#ffd4d4
+```
+
+**2-Level 이상을 쓴 파일을 지우면 그 블록들이 회수되지 않습니다.** 과제 범위를 Direct와 1-Level까지로 잡고 멈춘 부분이고, 아래 한계 항목에 그대로 적어 두었습니다.
+
+---
+
 ## 🚀 시작 가이드
 
 ### Requirements
@@ -64,6 +146,16 @@ $ make qemu
 # 종합 테스트 (5, 500, 5000, 50000 블록 파일 생성/읽기/삭제)
 $ ssufs_test
 ```
+
+---
+
+## ⚠️ 알려진 한계
+
+- **`itrunc()`가 2-Level · 3-Level 블록을 해제하지 않습니다.** Direct와 1-Level까지만 회수하므로 큰 파일을 지우면 블록이 누수됩니다.
+- **이 저장소만으로는 빌드되지 않습니다.** `Makefile`의 UPROGS가 `_ssufs_test`를 요구하는데 `ssufs_test.c` 소스가 없습니다. 빌드 산출물(`.o` · `.asm` · `.sym`)만 커밋되어 있습니다.
+- **`mkfs.c`는 멀티레벨을 모릅니다.** `iappend()`가 여전히 Direct + 단일 간접까지만 처리하므로, mkfs가 만드는 이미지 안의 파일은 최대 134블록입니다. 멀티레벨 인덱싱은 커널의 `bmap()`에서만 동작합니다.
+- **`bmap()`이 매크로 대신 리터럴을 씁니다.** `6` · `4` · `10` · `2` · `12`가 하드코딩되어 있어 `NDIRECT`나 `NINODEBLOCKS`를 바꿔도 따라오지 않습니다.
+- `sb.size` 방어 분기는 인덱스 블록 내부 엔트리에만 있고, `addrs[]` 최상위 슬롯과 Direct 블록에는 없습니다.
 
 ---
 
@@ -423,7 +515,7 @@ OS-Project_MultiLevelFileSystem/
 | `fs.c` | 파일 시스템 핵심 | `bmap()` 4단계 인덱싱 로직 구현, `itrunc()` 다단계 블록 해제 처리 |
 | `file.h` | In-memory inode | `struct inode`의 `addrs` 배열 크기를 `dinode`와 동일하게 변경 |
 | `param.h` | 시스템 파라미터 | `FSSIZE` 1000 → 2500000으로 확장 |
-| `mkfs.c` | FS 이미지 생성 | 대용량 파일 시스템 이미지 생성 지원 |
+| `mkfs.c` | FS 이미지 생성 | 코드 변경 없음. 바뀐 `param.h`·`fs.h`를 그대로 상속받아 FSSIZE·MAXFILE만 따라간다 |
 | `ssufs_test.c` | 테스트 프로그램 | 5/500/5000/50000 블록 단위 파일 CRUD 테스트 |
 | `Makefile` | 빌드 설정 | `_ssufs_test` UPROGS에 등록 |
 
